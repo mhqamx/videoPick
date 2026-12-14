@@ -63,7 +63,8 @@ object DownloadPlatformClassifier {
         return if (
             lower.startsWith("http://xhslink.com/") ||
             lower.startsWith("http://xhslink.cn/") ||
-            lower.startsWith("http://www.xiaohongshu.com/")
+            lower.startsWith("http://www.xiaohongshu.com/") ||
+            lower.startsWith("http://xiaohongshu.com/")
         ) {
             "https://" + url.removePrefix("http://")
         } else {

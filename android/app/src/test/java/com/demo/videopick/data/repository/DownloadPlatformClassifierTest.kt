@@ -39,6 +39,14 @@ class DownloadPlatformClassifierTest {
     }
 
     @Test
+    fun `upgrades bare xiaohongshu host to https`() {
+        assertEquals(
+            "https://xiaohongshu.com/explore/abc",
+            DownloadPlatformClassifier.extractXiaohongshuUrl("http://xiaohongshu.com/explore/abc"),
+        )
+    }
+
+    @Test
     fun `extracts xiaohongshu long link`() {
         val url = "https://www.xiaohongshu.com/discovery/item/6a584d24000000000f0126ee?type=video"
 

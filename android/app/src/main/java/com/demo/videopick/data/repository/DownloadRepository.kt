@@ -87,6 +87,10 @@ class DownloadRepository(private val context: Context) {
     companion object {
         private const val TAG = "DownloadRepository"
         private val BACKEND_URLS = listOf(BuildConfig.BACKEND_RESOLVE_URL).filter(String::isNotBlank)
+        private const val IPHONE_UA =
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+        private const val DESKTOP_UA =
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
     }
 
     private val instagramReelPattern = Regex(
@@ -1992,130 +1996,124 @@ class DownloadRepository(private val context: Context) {
         onProgress: (Float) -> Unit,
     ): String {
         val start = System.currentTimeMillis()
-        val candidates = candidateDownloadUrls(url)
+        val candidates = DownloadUrlFallback.candidates(url)
         logD("download.start fileName=$fileName candidates=$candidates")
+
+        val cacheDir = File(context.cacheDir, "downloads")
+        if (!cacheDir.exists()) cacheDir.mkdirs()
+        val file = File(cacheDir, fileName)
 
         var lastStatusCode = -1
         var lastError: Exception? = null
 
         for ((index, candidate) in candidates.withIndex()) {
-            try {
+            if (file.exists()) file.delete()
+            var receivedBytes = 0L
+            var totalBytes = -1L
+            var resumeAttempt = 0
+
+            while (resumeAttempt < 4) {
                 val requestBuilder = Request.Builder()
                     .url(candidate)
-                    .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36")
                     .header("Accept", "*/*")
-                    .header("Range", "bytes=0-")
+                    .header("Range", "bytes=$receivedBytes-")
                 applyPlatformDownloadHeaders(requestBuilder, candidate)
-                val request = requestBuilder.build()
-
-                downloadClient.newCall(request).execute().use { response ->
-                    lastStatusCode = response.code
-                    if (!response.isSuccessful) {
-                        logW("download.try[$index] failed status=${response.code} url=$candidate")
-                        return@use
-                    }
-                    val body = response.body ?: throw Exception("下载失败: 空响应")
-                    logD("download.try[$index] response status=${response.code} contentLength=${body.contentLength()} url=$candidate")
-
-                    val cacheDir = File(context.cacheDir, "downloads")
-                    if (!cacheDir.exists()) cacheDir.mkdirs()
-                    val file = File(cacheDir, fileName)
-
-                    val totalBytes = body.contentLength()
-                    var downloadedBytes = 0L
-
-                    FileOutputStream(file).use { fos ->
-                        val buffer = ByteArray(65536)
-                        val inputStream = body.byteStream()
-                        while (true) {
-                            val read = inputStream.read(buffer)
-                            if (read == -1) break
-                            fos.write(buffer, 0, read)
-                            downloadedBytes += read
-                            if (totalBytes > 0) {
-                                onProgress(downloadedBytes.toFloat() / totalBytes)
+                try {
+                    var statusRejected = false
+                    downloadClient.newCall(requestBuilder.build()).execute().use { response ->
+                        lastStatusCode = response.code
+                        logD("download.try[$index.$resumeAttempt] status=${response.code} url=$candidate")
+                        if (response.code !in 200..299) {
+                            statusRejected = true
+                            return@use
+                        }
+                        if (response.code == 200 && receivedBytes > 0L) {
+                            receivedBytes = 0L
+                            totalBytes = -1L
+                            if (file.exists()) file.delete()
+                        }
+                        response.header("Content-Range")
+                            ?.substringAfterLast("/", "")
+                            ?.toLongOrNull()
+                            ?.let { totalBytes = it }
+                        if (totalBytes <= 0L && response.code == 200) {
+                            val length = response.body?.contentLength() ?: -1L
+                            if (length > 0L) totalBytes = length
+                        }
+                        val body = response.body ?: throw Exception("下载失败: 空响应")
+                        FileOutputStream(file, receivedBytes > 0L).use { fos ->
+                            val buffer = ByteArray(65536)
+                            val inputStream = body.byteStream()
+                            while (true) {
+                                val read = inputStream.read(buffer)
+                                if (read == -1) break
+                                fos.write(buffer, 0, read)
+                                receivedBytes += read
+                                if (totalBytes > 0L) {
+                                    onProgress((receivedBytes.toFloat() / totalBytes).coerceAtMost(1f))
+                                }
                             }
                         }
                     }
-
-                    if (downloadedBytes <= 0) {
-                        throw Exception("下载失败: 空文件")
+                    if (statusRejected) {
+                        lastError = Exception("下载失败: HTTP $lastStatusCode")
+                        break
                     }
-
+                    if (receivedBytes <= 0L) {
+                        lastError = Exception("下载失败: 空文件")
+                        break
+                    }
+                    if (totalBytes > 0L && receivedBytes < totalBytes) {
+                        resumeAttempt += 1
+                        logW("download.try[$index] incomplete bytes=$receivedBytes/$totalBytes")
+                        continue
+                    }
                     onProgress(1f)
-                    logD("download.success path=${file.absolutePath} bytes=$downloadedBytes costMs=${System.currentTimeMillis() - start}")
+                    logD("download.success path=${file.absolutePath} bytes=$receivedBytes costMs=${System.currentTimeMillis() - start}")
                     return file.absolutePath
+                } catch (e: Exception) {
+                    lastError = e
+                    logW("download.try[$index.$resumeAttempt] exception=${e.message} url=$candidate")
+                    if (isRetriableNetworkError(e) && receivedBytes > 0L) {
+                        resumeAttempt += 1
+                        continue
+                    }
+                    break
                 }
-            } catch (e: Exception) {
-                lastError = e
-                logW("download.try[$index] exception=${e.message} url=$candidate")
             }
         }
 
-        lastError?.let { throw it }
-        throw Exception("下载失败: HTTP $lastStatusCode")
+        throw lastError ?: Exception("下载失败: HTTP $lastStatusCode")
     }
 
-    private fun candidateDownloadUrls(url: String): List<String> {
-        val result = linkedSetOf<String>()
-        fun add(value: String) {
-            if (value.isNotBlank()) result.add(value)
-        }
-
-        add(url)
-
-        extractBackendProxySourceUrl(url)?.let {
-            add(it)
-            return result.toList()
-        }
-
-        add(url.replace("/play/", "/playwm/"))
-
-        val stripped = stripQueryParam(url, "line")
-        if (stripped != url) {
-            add(stripped)
-            add(stripped.replace("/play/", "/playwm/"))
-        }
-
-        return result.toList()
-    }
-
-    private fun extractBackendProxySourceUrl(url: String): String? {
-        return try {
-            val uri = java.net.URI(url)
-            if (!uri.path.endsWith("/download")) return null
-            uri.rawQuery
-                ?.split("&")
-                ?.firstOrNull { it.substringBefore("=") == "source" }
-                ?.substringAfter("=", "")
-                ?.takeIf { it.isNotBlank() }
-                ?.let { java.net.URLDecoder.decode(it, "UTF-8") }
-        } catch (_: Exception) {
-            null
-        }
-    }
-
-    private fun stripQueryParam(url: String, name: String): String {
-        return try {
-            val uri = java.net.URI(url)
-            val rawQuery = uri.rawQuery ?: return url
-            val filteredQuery = rawQuery
-                .split("&")
-                .filter { it.substringBefore("=") != name }
-                .joinToString("&")
-                .ifBlank { null }
-            java.net.URI(uri.scheme, uri.authority, uri.path, filteredQuery, uri.fragment).toString()
-        } catch (_: Exception) {
-            url
-        }
+    private fun isRetriableNetworkError(error: Exception): Boolean {
+        return error is java.net.SocketTimeoutException ||
+            error is java.net.SocketException ||
+            error is java.io.InterruptedIOException
     }
 
     private fun applyPlatformDownloadHeaders(requestBuilder: Request.Builder, url: String) {
+        requestBuilder.header("User-Agent", IPHONE_UA)
+        requestBuilder.header("Referer", "https://www.douyin.com/")
+
+        if (WeChatChannelsParser.mediaUrl(url) != null) {
+            requestBuilder.header("Referer", "https://channels.weixin.qq.com/")
+            logD("download.headers platform=channels")
+            return
+        }
+
         val host = try {
             java.net.URI(url).host?.lowercase()
         } catch (_: Exception) {
             null
         } ?: return
+
+        if (host.contains("bilibili") || host.contains("bilivideo") || host.contains("upos") || host.endsWith(".akamaized.net")) {
+            requestBuilder.header("User-Agent", DESKTOP_UA)
+            requestBuilder.header("Referer", "https://www.bilibili.com/")
+            logD("download.headers platform=bilibili")
+            return
+        }
 
         val isInstagramHost = host == "instagram.com" || host.endsWith(".instagram.com") ||
             host == "cdninstagram.com" || host.endsWith(".cdninstagram.com") ||
@@ -2140,6 +2138,12 @@ class DownloadRepository(private val context: Context) {
                 requestBuilder.header("Cookie", buildCookieHeader(xCookies))
             }
             logD("download.headers platform=x cookie=${if (xCookies.isNotEmpty()) "present" else "absent"}")
+            return
+        }
+
+        if (host.contains("xhscdn") || host.contains("xiaohongshu")) {
+            requestBuilder.header("Referer", "https://www.xiaohongshu.com/")
+            logD("download.headers platform=xiaohongshu")
             return
         }
 
